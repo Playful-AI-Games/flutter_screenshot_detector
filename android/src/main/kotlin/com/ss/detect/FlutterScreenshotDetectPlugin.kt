@@ -140,12 +140,15 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
                 super.onChange(selfChange, uri)
                 uri?.let {
                     Log.d(TAG, "ContentObserver onChange: $it")
-                    if (isScreenshotUri(it)) {
-                        Log.d(TAG, "Screenshot confirmed! Sending event to Flutter")
+                    val (isScreenshot, emitAnyway) = checkScreenshotUri(it)
+                    if (isScreenshot || emitAnyway) {
+                        val method = if (isScreenshot) "content_observer" else "content_observer_unverified"
+                        Log.d(TAG, "Sending screenshot event to Flutter (method=$method, verified=$isScreenshot)")
                         eventSink?.success(mapOf(
-                            "method" to "content_observer",
+                            "method" to method,
                             "timestamp" to System.currentTimeMillis(),
-                            "path" to it.toString()
+                            "path" to it.toString(),
+                            "verified" to isScreenshot
                         ))
                     }
                 }
@@ -181,11 +184,16 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
      *
      * On Android, screenshots are typically saved to paths containing "screenshot"
      * (e.g., /Pictures/Screenshots/, DCIM/Screenshots/, or filenames like Screenshot_*.png)
+     *
+     * Returns a Pair of (isScreenshot, shouldEmitAnyway) where:
+     * - isScreenshot: true if we confirmed it's a screenshot
+     * - shouldEmitAnyway: true if we couldn't query (permission issue) and should emit
+     *   as a potential screenshot for analytics purposes
      */
-    private fun isScreenshotUri(uri: Uri): Boolean {
+    private fun checkScreenshotUri(uri: Uri): Pair<Boolean, Boolean> {
         val resolver = contentResolver ?: run {
             Log.w(TAG, "ContentResolver is null, cannot query URI")
-            return false
+            return Pair(false, true) // Can't query, emit anyway
         }
 
         // Columns to query - try both DATA (file path) and DISPLAY_NAME (filename)
@@ -200,13 +208,13 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
             cursor = resolver.query(uri, projection, null, null, null)
 
             if (cursor == null) {
-                Log.w(TAG, "Query returned null cursor for URI: $uri")
-                return false
+                Log.w(TAG, "Query returned null cursor for URI: $uri - likely permission issue, emitting anyway")
+                return Pair(false, true) // Permission issue, emit anyway
             }
 
             if (!cursor.moveToFirst()) {
-                Log.w(TAG, "Cursor is empty for URI: $uri")
-                return false
+                Log.w(TAG, "Cursor is empty for URI: $uri - likely permission issue, emitting anyway")
+                return Pair(false, true) // Permission issue, emit anyway
             }
 
             // Get all values for debugging
@@ -223,27 +231,30 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
             // Check file path (DATA column)
             if (filePath != null && containsScreenshotIndicator(filePath)) {
                 Log.d(TAG, "Screenshot detected via DATA path: $filePath")
-                return true
+                return Pair(true, false)
             }
 
             // Check display name (filename)
             if (displayName != null && containsScreenshotIndicator(displayName)) {
                 Log.d(TAG, "Screenshot detected via display name: $displayName")
-                return true
+                return Pair(true, false)
             }
 
             // Check relative path (Android 10+)
             if (relativePath != null && containsScreenshotIndicator(relativePath)) {
                 Log.d(TAG, "Screenshot detected via relative path: $relativePath")
-                return true
+                return Pair(true, false)
             }
 
             Log.d(TAG, "Not a screenshot - no 'screenshot' indicator found in paths")
-            return false
+            return Pair(false, false)
 
+        } catch (e: SecurityException) {
+            Log.w(TAG, "SecurityException querying MediaStore (missing READ_MEDIA_IMAGES permission?), emitting anyway", e)
+            return Pair(false, true) // Permission issue, emit anyway
         } catch (e: Exception) {
             Log.e(TAG, "Error querying MediaStore for URI: $uri", e)
-            return false
+            return Pair(false, false)
         } finally {
             cursor?.close()
         }

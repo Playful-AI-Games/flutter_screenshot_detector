@@ -24,11 +24,17 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
     private lateinit var channel: EventChannel
     private var activity: Activity? = null
     private var screenCaptureCallback: Activity.ScreenCaptureCallback? = null
+    private var isListening = false
+
+    companion object {
+        private const val TAG = "ScreenshotDetect"
+    }
 
     override fun onAttachedToEngine(@NonNull binding: FlutterPlugin.FlutterPluginBinding) {
         contentResolver = binding.applicationContext.contentResolver
         channel = EventChannel(binding.binaryMessenger, "com.ss.detect/events")
         channel.setStreamHandler(this)
+        Log.d(TAG, "Plugin attached to engine")
     }
 
     override fun onDetachedFromEngine(@NonNull binding: FlutterPlugin.FlutterPluginBinding) {
@@ -36,62 +42,98 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
         contentResolver = null
         screenshotObserver = null
         unregisterScreenCaptureCallback()
+        Log.d(TAG, "Plugin detached from engine")
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         activity = binding.activity
-        registerScreenCaptureCallback()
+        Log.d(TAG, "Attached to activity: ${activity?.javaClass?.simpleName}")
+        // Only register callback if already listening (eventSink is set)
+        if (isListening) {
+            registerScreenCaptureCallback()
+        }
     }
 
     override fun onDetachedFromActivity() {
         unregisterScreenCaptureCallback()
         activity = null
+        Log.d(TAG, "Detached from activity")
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
         activity = binding.activity
-        registerScreenCaptureCallback()
+        Log.d(TAG, "Reattached to activity for config changes")
+        if (isListening) {
+            registerScreenCaptureCallback()
+        }
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
         unregisterScreenCaptureCallback()
         activity = null
+        Log.d(TAG, "Detached from activity for config changes")
     }
 
     private fun registerScreenCaptureCallback() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            Log.d("INFO","Android 14 detected")
+            Log.d(TAG, "Android 14+ detected (API ${Build.VERSION.SDK_INT}), registering ScreenCaptureCallback")
+
+            if (activity == null) {
+                Log.w(TAG, "Cannot register ScreenCaptureCallback: activity is null")
+                return
+            }
+
+            if (eventSink == null) {
+                Log.w(TAG, "Cannot register ScreenCaptureCallback: eventSink is null")
+                return
+            }
+
+            // Unregister existing callback first
+            unregisterScreenCaptureCallback()
+
             screenCaptureCallback = Activity.ScreenCaptureCallback {
+                Log.d(TAG, "ScreenCaptureCallback triggered!")
                 eventSink?.success(mapOf(
                     "method" to "screen_capture_callback",
                     "timestamp" to System.currentTimeMillis()
                 ))
             }
-            Log.d("INFO","SS CAPTURED")
+
             activity?.registerScreenCaptureCallback(
                 activity!!.mainExecutor,
                 screenCaptureCallback!!
             )
+            Log.d(TAG, "ScreenCaptureCallback registered successfully")
+        } else {
+            Log.d(TAG, "Android < 14 (API ${Build.VERSION.SDK_INT}), using ContentObserver only")
         }
     }
 
     private fun unregisterScreenCaptureCallback() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && screenCaptureCallback != null) {
-            activity?.unregisterScreenCaptureCallback(screenCaptureCallback!!)
+            try {
+                activity?.unregisterScreenCaptureCallback(screenCaptureCallback!!)
+                Log.d(TAG, "ScreenCaptureCallback unregistered")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error unregistering ScreenCaptureCallback", e)
+            }
             screenCaptureCallback = null
         }
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+        Log.d(TAG, "onListen called, setting up screenshot detection")
         eventSink = events
+        isListening = true
 
-        // Set up content observer for older Android versions
+        // Set up content observer (works on all Android versions as fallback)
         screenshotObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
                 uri?.let {
-                    Log.d("ScreenshotDetect", "ContentObserver onChange: $it")
+                    Log.d(TAG, "ContentObserver onChange: $it")
                     if (isScreenshotUri(it)) {
+                        Log.d(TAG, "Screenshot confirmed! Sending event to Flutter")
                         eventSink?.success(mapOf(
                             "method" to "content_observer",
                             "timestamp" to System.currentTimeMillis(),
@@ -107,12 +149,19 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
             true,
             screenshotObserver!!
         )
+        Log.d(TAG, "ContentObserver registered")
+
         // Register screen capture callback for Android 14+
+        // This is called AFTER eventSink is set, so the callback will work
         registerScreenCaptureCallback()
     }
 
     override fun onCancel(arguments: Any?) {
-        contentResolver?.unregisterContentObserver(screenshotObserver!!)
+        Log.d(TAG, "onCancel called, cleaning up")
+        isListening = false
+        screenshotObserver?.let {
+            contentResolver?.unregisterContentObserver(it)
+        }
         unregisterScreenCaptureCallback()
         eventSink = null
         screenshotObserver = null
@@ -126,7 +175,10 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
      * (e.g., /Pictures/Screenshots/, DCIM/Screenshots/, or filenames like Screenshot_*.png)
      */
     private fun isScreenshotUri(uri: Uri): Boolean {
-        val resolver = contentResolver ?: return false
+        val resolver = contentResolver ?: run {
+            Log.w(TAG, "ContentResolver is null, cannot query URI")
+            return false
+        }
 
         // Columns to query - try both DATA (file path) and DISPLAY_NAME (filename)
         val projection = arrayOf(
@@ -138,46 +190,55 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
         var cursor: Cursor? = null
         try {
             cursor = resolver.query(uri, projection, null, null, null)
-            if (cursor != null && cursor.moveToFirst()) {
-                // Check file path (DATA column) - deprecated but still works
-                val dataIndex = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
-                if (dataIndex >= 0) {
-                    val filePath = cursor.getString(dataIndex)
-                    if (filePath != null && containsScreenshotIndicator(filePath)) {
-                        Log.d("ScreenshotDetect", "Screenshot detected via DATA path: $filePath")
-                        return true
-                    }
-                }
 
-                // Check display name (filename)
-                val displayNameIndex = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
-                if (displayNameIndex >= 0) {
-                    val displayName = cursor.getString(displayNameIndex)
-                    if (displayName != null && containsScreenshotIndicator(displayName)) {
-                        Log.d("ScreenshotDetect", "Screenshot detected via display name: $displayName")
-                        return true
-                    }
-                }
-
-                // Check relative path (Android 10+)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val relativePathIndex = cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
-                    if (relativePathIndex >= 0) {
-                        val relativePath = cursor.getString(relativePathIndex)
-                        if (relativePath != null && containsScreenshotIndicator(relativePath)) {
-                            Log.d("ScreenshotDetect", "Screenshot detected via relative path: $relativePath")
-                            return true
-                        }
-                    }
-                }
+            if (cursor == null) {
+                Log.w(TAG, "Query returned null cursor for URI: $uri")
+                return false
             }
+
+            if (!cursor.moveToFirst()) {
+                Log.w(TAG, "Cursor is empty for URI: $uri")
+                return false
+            }
+
+            // Get all values for debugging
+            val dataIndex = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+            val displayNameIndex = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+            val relativePathIndex = cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+
+            val filePath = if (dataIndex >= 0) cursor.getString(dataIndex) else null
+            val displayName = if (displayNameIndex >= 0) cursor.getString(displayNameIndex) else null
+            val relativePath = if (relativePathIndex >= 0) cursor.getString(relativePathIndex) else null
+
+            Log.d(TAG, "MediaStore query results - DATA: $filePath, DISPLAY_NAME: $displayName, RELATIVE_PATH: $relativePath")
+
+            // Check file path (DATA column)
+            if (filePath != null && containsScreenshotIndicator(filePath)) {
+                Log.d(TAG, "Screenshot detected via DATA path: $filePath")
+                return true
+            }
+
+            // Check display name (filename)
+            if (displayName != null && containsScreenshotIndicator(displayName)) {
+                Log.d(TAG, "Screenshot detected via display name: $displayName")
+                return true
+            }
+
+            // Check relative path (Android 10+)
+            if (relativePath != null && containsScreenshotIndicator(relativePath)) {
+                Log.d(TAG, "Screenshot detected via relative path: $relativePath")
+                return true
+            }
+
+            Log.d(TAG, "Not a screenshot - no 'screenshot' indicator found in paths")
+            return false
+
         } catch (e: Exception) {
-            Log.e("ScreenshotDetect", "Error querying MediaStore for screenshot path", e)
+            Log.e(TAG, "Error querying MediaStore for URI: $uri", e)
+            return false
         } finally {
             cursor?.close()
         }
-
-        return false
     }
 
     /**

@@ -78,12 +78,16 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             Log.d(TAG, "Android 14+ detected (API ${Build.VERSION.SDK_INT}), registering ScreenCaptureCallback")
 
-            if (activity == null) {
+            // Capture to local variables to prevent race conditions
+            val currentActivity = activity
+            val currentEventSink = eventSink
+
+            if (currentActivity == null) {
                 Log.w(TAG, "Cannot register ScreenCaptureCallback: activity is null")
                 return
             }
 
-            if (eventSink == null) {
+            if (currentEventSink == null) {
                 Log.w(TAG, "Cannot register ScreenCaptureCallback: eventSink is null")
                 return
             }
@@ -91,19 +95,23 @@ class FlutterScreenshotDetectPlugin: FlutterPlugin, EventChannel.StreamHandler, 
             // Unregister existing callback first
             unregisterScreenCaptureCallback()
 
-            screenCaptureCallback = Activity.ScreenCaptureCallback {
-                Log.d(TAG, "ScreenCaptureCallback triggered!")
-                eventSink?.success(mapOf(
-                    "method" to "screen_capture_callback",
-                    "timestamp" to System.currentTimeMillis()
-                ))
-            }
+            try {
+                screenCaptureCallback = Activity.ScreenCaptureCallback {
+                    Log.d(TAG, "ScreenCaptureCallback triggered!")
+                    eventSink?.success(mapOf(
+                        "method" to "screen_capture_callback",
+                        "timestamp" to System.currentTimeMillis()
+                    ))
+                }
 
-            activity?.registerScreenCaptureCallback(
-                activity!!.mainExecutor,
-                screenCaptureCallback!!
-            )
-            Log.d(TAG, "ScreenCaptureCallback registered successfully")
+                currentActivity.registerScreenCaptureCallback(
+                    currentActivity.mainExecutor,
+                    screenCaptureCallback!!
+                )
+                Log.d(TAG, "ScreenCaptureCallback registered successfully")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error registering ScreenCaptureCallback", e)
+            }
         } else {
             Log.d(TAG, "Android < 14 (API ${Build.VERSION.SDK_INT}), using ContentObserver only")
         }
